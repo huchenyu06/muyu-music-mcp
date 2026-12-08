@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+木俞 · 云端音乐解析 MCP 服务
+================================
+
+作用：连上小智云端的 MCP 接入点，提供一个 `resolve_music_url` 工具。
+LLM 收到"播放青花瓷"这类指令时，先调本工具拿到可播放的 HTTP 直链和参数，
+再调用设备端工具 self.online_music.play_music(url, song, artist) 真正出声。
+
+设计要点：
+- 单文件、零第三方框架依赖（只用标准库 + websockets）
+- WebSocket 上跑纯 JSON-RPC 2.0（官方 mcp_pipe.py 也是逐行透传，无额外包装）
+- 断线自动重连（指数退避）
+- 音源：网易云公开接口，返回 HTTP 明文直链（设备端 C3 可直连，免 TLS）
+- 工具返回值 < 1024 字节，符合小智设备端限制
+
+环境变量：
+- MCP_ENDPOINT  必填，小智控制台的 wss://api.xiaozhi.me/mcp/?token=... 接入点
+- MUSIC_BR      可选，比特率，默认 128000
+- LOG_LEVEL     可选，默认 INFO
+
+运行：
+    pip install websockets
+    export MCP_ENDPOINT='wss://api.xiaozhi.me/mcp/?token=你的token'
+    python music_mcp_server.py
+"""
+
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import sys
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, Optional
+
+try:
+    import websockets
+except ImportError:
+    sys.stderr.write(
+        "缺少依赖 websockets，请先运行: pip install websockets\n"
+    )
+    raise
+
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("MusicMcp")
+
+MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "").strip()
+MUSIC_BR = os.environ.get("MUSIC_BR", "128000").strip()
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "muyu-music-mcp", "version": "1.0.0"}
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+
+# --------------------------------------------------------------------------
+# 工具定义：工具名 / 描述 / 参数 schema
+# 注意：description 直接喂给 LLM，写清楚"何时调用"和"返回后要做什么"。
+# --------------------------------------------------------------------------
+TOOLS = [
+    {
+        "name": "resolve_music_url",
+        "description": (
+            "搜索歌曲并解析出可直接播放的音频URL。当用户说'播放/放/听某首歌'时"
+            "必须先调用本工具。返回 url/song/artist 以及 device_arguments。"
+            "解析成功后，必须立即调用设备端工具 self.online_music.play_music，"
+            "并把 device_arguments 原样作为它的参数传入，不要修改url，不要只说话不播放。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "歌曲名，可带歌手，例如：青花瓷 或 周杰伦 青花瓷",
+                },
+                "artist": {
+                    "type": "string",
+                    "description": "歌手名，可选，用于提高搜索准确度，例如：周杰伦",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "stop_music",
+        "description": (
+            "停止当前正在播放的音乐。当用户说'停止播放/别放了/关掉音乐'时调用。"
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+# --------------------------------------------------------------------------
+# 网易云搜歌 → HTTP 明文直链
+# --------------------------------------------------------------------------
+def _http_get_json(url: str, timeout: int = 10) -> Optional[Dict[str, Any]]:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("HTTP 请求失败 %s: %s", url.split("?")[0], exc)
+        return None
+
+
+def _clean_query(query: str, artist: str = "") -> str:
+    """去掉语音识别常见的句尾语气词，避免搜成钢琴版等错误结果。"""
+    q = (query or "").strip()
+    for word in ("给我听", "给我放", "听一下", "放一下", "来一首", "放一首", "播放"):
+        q = q.replace(word, " ")
+    for ch in ("听", "吧", "呗", "呀", "哦", "哈", "啊", "的歌", "歌曲"):
+        if q.endswith(ch) and len(q) > len(ch):
+            q = q[: -len(ch)]
+    q = q.strip()
+    if artist:
+        artist = artist.strip()
+        if artist and artist not in q:
+            q = f"{artist} {q}"
+    return q
+
+
+def resolve_music(query: str, artist: str = "") -> Dict[str, Any]:
+    """搜索并解析第一首可播放歌曲。返回 dict，playable=False 表示失败。"""
+    q = _clean_query(query, artist)
+    if not q:
+        return {"playable": False, "reason": "空的歌名"}
+
+    log.info("搜歌: %s", q)
+    params = urllib.parse.urlencode(
+        {"s": q, "type": 1, "offset": 0, "limit": 5}
+    )
+    search_url = f"http://music.163.com/api/search/get?{params}"
+    data = _http_get_json(search_url)
+    if not data or data.get("code") != 200:
+        return {"playable": False, "reason": "搜索接口无响应"}
+
+    try:
+        songs = data["result"]["songs"]
+    except (KeyError, TypeError):
+        return {"playable": False, "reason": "搜索无结果"}
+
+    if not songs:
+        return {"playable": False, "reason": "没有匹配的歌曲"}
+
+    # 候选排序：网易云的 artists 字段经常是脏数据（翻唱版也可能挂原唱名字），
+    # 因此以"歌名干净度"为主排序：完全等于歌名 > 无括号后缀 > 无翻唱标签。
+    bad_tags = ("钢琴版", "治愈版", "翻唱", "cover", "伴奏", "纯音乐",
+                "现场版", "live", "remix", "dj版", "铃声", "片段", "正式版")
+    clean_name = _clean_query(query)  # 去掉语气词后的纯歌名
+
+    def score(song: Dict[str, Any]) -> int:
+        s = 0
+        nm = (song.get("name") or "").strip()
+        low = nm.lower()
+        # 歌名精确等于用户所说的歌名 —— 最优先
+        if nm == clean_name:
+            s += 100
+        # 带任何翻唱/版本后缀都扣分
+        for tag in bad_tags:
+            if tag in low:
+                s -= 30
+        # 带括号（版本标注）扣分
+        if "(" in nm or "（" in nm:
+            s -= 15
+        # 歌名越短越接近原版
+        s -= len(nm) * 0.5
+        return int(s)
+
+    ranked = sorted(songs[:8], key=score, reverse=True)
+
+    tried = 0
+    for song in ranked[:5]:
+        sid = song.get("id")
+        name = song.get("name") or q
+        artists = song.get("artists") or []
+        artist_name = "/".join(a.get("name", "") for a in artists if a)
+        tried += 1
+
+        # 取播放直链。ids 必须是 [id] 形式的 JSON 数组字符串。
+        ids_json = json.dumps([sid], separators=(",", ":"))
+        url_params = urllib.parse.urlencode(
+            {"id": sid, "ids": ids_json, "br": MUSIC_BR}
+        )
+        url_api = f"http://music.163.com/api/song/enhance/player/url?{url_params}"
+        d = _http_get_json(url_api)
+        if not d or d.get("code") != 200:
+            continue
+        try:
+            item = d["data"][0]
+        except (KeyError, IndexError, TypeError):
+            continue
+        direct = item.get("url")
+        if not direct:
+            # 无版权 / VIP 歌曲，试下一首
+            log.info("《%s》无播放直链，换下一首", name)
+            continue
+
+        # 强制转成 http（网易云返回的本来就是 http 明文，保险起见）
+        if direct.startswith("https://"):
+            direct = "http://" + direct[len("https://") :]
+
+        log.info("解析成功: %s - %s", artist_name, name)
+        return {
+            "playable": True,
+            "url": direct,
+            "song": name,
+            "artist": artist_name,
+            "tried": tried,
+        }
+
+    return {"playable": False, "reason": f"前 {tried} 首均无播放直链(可能版权限制)"}
+
+
+# --------------------------------------------------------------------------
+# JSON-RPC 2.0 处理
+# --------------------------------------------------------------------------
+def _result(msg_id: Any, result: Dict[str, Any]) -> str:
+    return json.dumps(
+        {"jsonrpc": "2.0", "id": msg_id, "result": result},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _tool_text(msg_id: Any, text: str, is_error: bool = False) -> str:
+    """工具结果：result.content[0].text 是 LLM 实际读到的内容。"""
+    result = {
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+    }
+    return _result(msg_id, result)
+
+
+def handle_message(raw: str) -> Optional[str]:
+    """处理一条入站 JSON-RPC 消息，返回要发回的字符串（无需回复则返回 None）。"""
+    try:
+        msg = json.loads(raw)
+    except json.JSONDecodeError:
+        log.warning("收到非 JSON 消息: %r", raw[:100])
+        return None
+
+    if not isinstance(msg, dict):
+        return None
+
+    method = msg.get("method")
+    msg_id = msg.get("id", 0)
+
+    # 通知类消息（无 id）不需要回复
+    if method in ("notifications/initialized", "initialized", "notifications/cancelled"):
+        return None
+
+    if method == "initialize":
+        log.info("initialize 握手")
+        return _result(
+            msg_id,
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            },
+        )
+
+    if method == "ping":
+        return _result(msg_id, {})
+
+    if method == "tools/list":
+        log.info("tools/list: %d 个工具", len(TOOLS))
+        return _result(msg_id, {"tools": TOOLS})
+
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name", "")
+        args = params.get("arguments") or {}
+        log.info("tools/call: %s", name)
+
+        if name == "resolve_music_url":
+            query = args.get("query") or args.get("song") or ""
+            artist = args.get("artist") or ""
+            info = resolve_music(str(query), str(artist))
+            if not info.get("playable"):
+                return _tool_text(
+                    msg_id,
+                    f"解析失败：{info.get('reason', '未知原因')}。请换个歌名或歌手再试。",
+                    is_error=True,
+                )
+            # device_arguments 必须与设备端 inputSchema 完全一致：
+            # self.online_music.play_music 必填 url + song，可选 artist
+            device_arguments = {
+                "url": info["url"],
+                "song": info["song"],
+                "artist": info["artist"],
+            }
+            # 返回值控制在 1024 字节内（小智设备端限制）
+            text = json.dumps(
+                {
+                    "ok": True,
+                    "song": info["song"],
+                    "artist": info["artist"],
+                    "device_arguments": device_arguments,
+                    "hint": "立即调用设备端 self.online_music.play_music，参数原样使用 device_arguments",
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            return _tool_text(msg_id, text)
+
+        if name in ("stop_music", "self.online_music.stop"):
+            # 停止播放由设备端工具完成；这里告诉 LLM 去调设备端工具。
+            return _tool_text(
+                msg_id,
+                "请调用设备端工具 self.online_music.stop 停止音乐。",
+            )
+
+        return _tool_text(msg_id, f"未知工具: {name}", is_error=True)
+
+    # 未知方法
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        },
+        ensure_ascii=False,
+    )
+
+
+# --------------------------------------------------------------------------
+# 健康检查 HTTP 服务（供 Render/Railway 判定存活，防止免费层休眠）
+# 只监听 0.0.0.0:PORT，返回 200。用标准库实现，零额外依赖。
+# --------------------------------------------------------------------------
+async def _health_handler(reader: asyncio.StreamReader,
+                          writer: asyncio.StreamWriter) -> None:
+    try:
+        await reader.read(1024)  # 读完请求头即可
+        body = b"OK"
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Content-Length: 2\r\n"
+            b"Connection: close\r\n\r\n" + body
+        )
+        await writer.drain()
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        writer.close()
+
+
+async def run_health_server() -> None:
+    port = int(os.environ.get("PORT", "10000"))
+    try:
+        server = await asyncio.start_server(
+            _health_handler, host="0.0.0.0", port=port
+        )
+        log.info("健康检查服务监听 0.0.0.0:%d", port)
+        async with server:
+            await server.serve_forever()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("健康检查服务启动失败（本地运行可忽略）: %s", exc)
+
+
+# --------------------------------------------------------------------------
+# WebSocket 主循环（带断线重连）
+# --------------------------------------------------------------------------
+async def ws_loop() -> None:
+    if not MCP_ENDPOINT:
+        log.error(
+            "未设置 MCP_ENDPOINT。请在小智控制台获取 wss://api.xiaozhi.me/mcp/?token=... "
+            "并通过环境变量或 .env 提供。"
+        )
+        raise SystemExit(1)
+
+    log.info("连接小智 MCP 接入点: %s", _mask_endpoint(MCP_ENDPOINT))
+
+    backoff = 1.0
+    while True:
+        try:
+            async with websockets.connect(
+                MCP_ENDPOINT,
+                ping_interval=None,  # 入站 ping 由 handle_message 回复
+                max_size=None,
+                open_timeout=20,
+            ) as ws:
+                log.info("已连接，等待云端消息（initialize / tools/list / tools/call）")
+                backoff = 1.0
+                async for raw in ws:
+                    reply = handle_message(raw)
+                    if reply is not None:
+                        await ws.send(reply)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("连接断开: %s；%.1f 秒后重连", exc, backoff)
+            await asyncio.sleep(backoff + random.random() * 0.3)
+            backoff = min(backoff * 2, 60.0)
+
+
+async def run() -> None:
+    # 两个任务并发：健康检查端口 + WebSocket MCP 长连接
+    await asyncio.gather(
+        run_health_server(),
+        ws_loop(),
+    )
+
+
+def _mask_endpoint(url: str) -> str:
+    """日志里隐藏 token。"""
+    return re.sub(r"(token=)[^&\s]+", r"\1***", url)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        log.info("已退出")

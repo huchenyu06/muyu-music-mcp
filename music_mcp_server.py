@@ -33,6 +33,7 @@ import os
 import random
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, Optional
@@ -100,14 +101,22 @@ TOOLS = [
 # --------------------------------------------------------------------------
 # 网易云搜歌 → HTTP 明文直链
 # --------------------------------------------------------------------------
-def _http_get_json(url: str, timeout: int = 10) -> Optional[Dict[str, Any]]:
+def _http_get_json(url: str, timeout: int = 12, retries: int = 2) -> Optional[Dict[str, Any]]:
+    # 云端容器（如新加坡节点）访问 music.163.com 偶发超时/被限，
+    # 加指数退避重试，避免因单次网络抖动误判为"解析失败"。
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
-    except Exception as exc:  # noqa: BLE001
-        log.warning("HTTP 请求失败 %s: %s", url.split("?")[0], exc)
-        return None
+    last_exc = None
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            log.warning("HTTP 请求失败(第%d/%d次) %s: %s",
+                        attempt + 1, retries + 1, url.split("?")[0], exc)
+            if attempt < retries:
+                time.sleep(0.6 * (attempt + 1))
+    return None
 
 
 def _clean_query(query: str, artist: str = "") -> str:
@@ -118,6 +127,8 @@ def _clean_query(query: str, artist: str = "") -> str:
     for ch in ("听", "吧", "呗", "呀", "哦", "哈", "啊", "的歌", "歌曲"):
         if q.endswith(ch) and len(q) > len(ch):
             q = q[: -len(ch)]
+    # 去掉 ASR 自动加的句末标点（。？！,.?! 等），避免搜成"青花瓷。"
+    q = re.sub(r"[。？！?！.,，、；;：:]+$", "", q).strip()
     q = q.strip()
     if artist:
         artist = artist.strip()
@@ -238,7 +249,7 @@ def _tool_text(msg_id: Any, text: str, is_error: bool = False) -> str:
     return _result(msg_id, result)
 
 
-def handle_message(raw: str) -> Optional[str]:
+async def handle_message(raw: str) -> Optional[str]:
     """处理一条入站 JSON-RPC 消息，返回要发回的字符串（无需回复则返回 None）。"""
     try:
         msg = json.loads(raw)
@@ -283,7 +294,8 @@ def handle_message(raw: str) -> Optional[str]:
         if name == "resolve_music_url":
             query = args.get("query") or args.get("song") or ""
             artist = args.get("artist") or ""
-            info = resolve_music(str(query), str(artist))
+            # 阻塞式 HTTP 丢线程池，避免卡死 event loop 导致 ping 发不出去/连接被掐断
+            info = await asyncio.to_thread(resolve_music, str(query), str(artist))
             if not info.get("playable"):
                 return _tool_text(
                     msg_id,
@@ -384,14 +396,18 @@ async def ws_loop() -> None:
         try:
             async with websockets.connect(
                 MCP_ENDPOINT,
-                ping_interval=None,  # 入站 ping 由 handle_message 回复
+                # 主动心跳：空闲 WebSocket 会被中间代理/NAT 掐断
+                # （日志里 "no close frame received or sent" 每 1-2 分钟一次）。
+                # 每 20s 发一次 ping 保活；入站 ping 仍由 handle_message 回复。
+                ping_interval=20,
+                ping_timeout=20,
                 max_size=None,
                 open_timeout=20,
             ) as ws:
                 log.info("已连接，等待云端消息（initialize / tools/list / tools/call）")
                 backoff = 1.0
                 async for raw in ws:
-                    reply = handle_message(raw)
+                    reply = await handle_message(raw)
                     if reply is not None:
                         await ws.send(reply)
         except asyncio.CancelledError:
@@ -415,8 +431,8 @@ def _mask_endpoint(url: str) -> str:
     return re.sub(r"(token=)[^&\s]+", r"\1***", url)
 
 
-if __name__ == "__main__":
-    try:
-        asyncio.run(run())
-    except KeyboardInterrupt:
-        log.info("已退出")
+# 直接启动（Altare 用 python music_mcp_server.py 运行）
+try:
+    asyncio.run(run())
+except KeyboardInterrupt:
+    log.info("已退出")

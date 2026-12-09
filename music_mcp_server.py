@@ -465,6 +465,10 @@ OPUS_BITRATE = os.environ.get("OPUS_BITRATE", "24k")  # 24 kbps ≈ 3 KB/s
 # 否则整首歌几秒内灌满设备小队列 -> 丢帧 -> 卡顿。设为 0 可关闭 pacing。
 OPUS_PACE = os.environ.get("OPUS_PACE", "1") not in ("0", "false", "False", "no")
 OPUS_FRAME_MS = 60  # 设备端解码器偏好 60ms；ffmpeg 实际帧长由 TOC 告知设备
+# 批量发送：累积约 OPUS_BATCH_MS 的帧合并成一个 chunk 再发。逐帧(20ms)发会让
+# 设备的 esp_http_client 频繁 EAGAIN 空转，7 秒音频被拉长到 65 秒。批量后每
+# 次 read 能拿到约 10 帧、形成缓冲，节奏仍为实时。0=关闭批量(逐帧发)。
+OPUS_BATCH_MS = int(os.environ.get("OPUS_BATCH_MS", "200"))
 
 
 def _opus_frame_ms(pkt: bytes) -> int:
@@ -588,6 +592,8 @@ def transcode_opus(query: str, artist: str, write) -> int:
     total = 0
     npackets = 0
     first_ms = 0
+    batch = []          # accumulating frames for one chunked write
+    batch_ms = 0.0      # audio duration (ms) currently in batch
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert proc.stdout is not None
@@ -611,15 +617,25 @@ def transcode_opus(query: str, artist: str, write) -> int:
                 log.info("Opus 首帧时长=%dms, 首包=%d字节", first_ms, len(pkt))
             frame_ms = _opus_frame_ms(pkt)
             frame = struct.pack(">HB", len(pkt), frame_ms) + pkt
-            write(frame)
+            batch.append(frame)
+            batch_ms += _opus_packet_ms(pkt)
             total += len(frame)
             npackets += 1
-            # Pace at real time: the device I2S consumes exactly frame_ms of
-            # audio per frame. Without this the cloud dumps the whole song in
-            # seconds, overflowing the device's small queue -> dropped frames
-            # -> stuttering. Sleeping here backs off ffmpeg's stdout pipe too.
-            if OPUS_PACE:
-                time.sleep(_opus_packet_ms(pkt) / 1000.0)
+            # Flush the batch once it holds ~OPUS_BATCH_MS of audio. Sending one
+            # chunk per 20 ms frame starves the device's HTTP reader (EAGAIN),
+            # stretching playback. Batching gives it several frames per read.
+            # Sleep exactly the batch's audio duration so the pace stays real time.
+            if not OPUS_PACE or batch_ms >= OPUS_BATCH_MS:
+                if batch:
+                    write(b"".join(batch))
+                    batch.clear()
+                if OPUS_PACE and batch_ms > 0:
+                    time.sleep(batch_ms / 1000.0)
+                batch_ms = 0.0
+        # Flush any remaining frames at EOF.
+        if batch:
+            write(b"".join(batch))
+            batch.clear()
         proc.stdout.close()
         err = proc.stderr.read(2048) if proc.stderr else b""
         proc.wait(timeout=10)

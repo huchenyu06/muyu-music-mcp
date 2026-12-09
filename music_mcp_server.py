@@ -40,6 +40,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -454,11 +455,165 @@ def transcode_pcm(query: str, artist: str, write) -> int:
     return total
 
 
-def pcm_stream_url(query: str, artist: str = "") -> str:
-    """生成设备端可下载的 PCM 流 URL。"""
+# --------------------------------------------------------------------------
+# Opus 低码率流：把 MP3 转成 Ogg/Opus，再拆成「2 字节长度前缀 + Opus 包」的
+# 帧流发给设备。设备端复用 TTS 已有的 esp_opus_dec 解码器，码率从 PCM 的
+# 48 KB/s 降到 ~4 KB/s，彻底消除海外节点到设备的跨境带宽瓶颈。
+# --------------------------------------------------------------------------
+OPUS_BITRATE = os.environ.get("OPUS_BITRATE", "24k")  # 24 kbps ≈ 3 KB/s
+OPUS_FRAME_MS = 60  # 设备端解码器偏好 60ms；ffmpeg 实际帧长由 TOC 告知设备
+
+
+def _opus_frame_ms(pkt: bytes) -> int:
+    """从 Opus 包首字节 TOC 解析实际帧时长(ms)，供设备端配置解码器。
+
+    Opus TOC: config = (toc >> 3) & 0x1f
+      config 0..11  : SILK  10/20/40/60 ms
+      config 12..15 : Hybrid 10/20 ms
+      config 16..31 : CELT  2.5/5/10/20 ms
+    设备端解码器只支持 5/10/20/40/60/80/100/120 ms，这里映射到最接近值。
+    """
+    if not pkt:
+        return 20
+    config = (pkt[0] >> 3) & 0x1f
+    if config < 12:
+        ms = (10, 20, 40, 60)[config % 4]
+    elif config < 16:
+        ms = (10, 20)[(config - 12) % 2]
+    else:
+        ms = (2.5, 5, 10, 20)[(config - 16) % 4]
+    # 映射到设备端支持的帧长
+    if ms <= 5:
+        return 5
+    if ms <= 10:
+        return 10
+    if ms <= 20:
+        return 20
+    if ms <= 40:
+        return 40
+    return 60
+
+
+def _iter_ogg_opus_packets(chunks):
+    """增量解析 Ogg 页，按 lacing values 还原完整 Opus 包。
+
+    chunks: 可迭代的 bytes 块（ffmpeg stdout）。逐页解析，跨页的 Opus 包用
+    pending 累积，遇到 lacing<255 才 yield 一个完整包。整首歌不载入内存。
+    """
+    buf = bytearray()
+    pending = bytearray()
+    page_count = 0
+    for chunk in chunks:
+        buf.extend(chunk)
+        while True:
+            if len(buf) < 27:
+                break
+            if buf[0:4] != b"OggS":
+                idx = buf.find(b"OggS")
+                if idx < 0:
+                    buf.clear()
+                    break
+                del buf[:idx]
+                continue
+            nseg = buf[26]
+            if len(buf) < 27 + nseg:
+                break
+            seg_table = buf[27:27 + nseg]
+            body_len = sum(seg_table)
+            if len(buf) < 27 + nseg + body_len:
+                break
+            body = buf[27 + nseg:27 + nseg + body_len]
+            del buf[:27 + nseg + body_len]
+            page_count += 1
+            off = 0
+            for lace in seg_table:
+                pending.extend(body[off:off + lace])
+                off += lace
+                if lace < 255:  # 包结束
+                    yield bytes(pending)
+                    pending.clear()
+    if page_count == 0:
+        log.warning("Ogg 解析未读到任何页")
+
+
+def transcode_opus(query: str, artist: str, write) -> int:
+    """取本地缓存 MP3 -> ffmpeg 转 Ogg/Opus -> 拆包 -> 流式写帧流。
+
+    帧格式: [2 字节大端长度][1 字节帧时长 ms][Opus 包内容]
+    设备端按此切包，用帧时长配置 esp_opus_dec 解码器，输出 24kHz PCM 写 I2S。
+    返回写入字节数。
+    """
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        log.error("找不到 ffmpeg；请在容器里安装：apt install -y ffmpeg")
+        return 0
+    mp3_path = ensure_cached(query, artist)
+    if not mp3_path:
+        log.error("缓存/下载失败，无法转码: %s - %s", artist, query)
+        return 0
+    log.info("Opus 转码开始: %s - %s -> ogg/opus %s", artist, query, OPUS_BITRATE)
+
+    cmd = [
+        ffmpeg,
+        "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", mp3_path,
+        "-vn",
+        "-ac", "1",
+        "-c:a", "libopus",
+        "-b:a", OPUS_BITRATE,
+        "-f", "ogg",
+        "pipe:1",
+    ]
+    total = 0
+    npackets = 0
+    first_ms = 0
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdout is not None
+
+        def chunks():
+            while True:
+                c = proc.stdout.read(8192)
+                if not c:
+                    break
+                yield c
+
+        for pkt in _iter_ogg_opus_packets(chunks()):
+            if not pkt:
+                continue
+            if pkt[:8] in (b"OpusHead", b"OpusTags"):
+                continue
+            if len(pkt) > 0xFFFF:
+                continue
+            if not first_ms:
+                first_ms = _opus_frame_ms(pkt)
+                log.info("Opus 首帧时长=%dms, 首包=%d字节", first_ms, len(pkt))
+            frame = struct.pack(">HB", len(pkt), _opus_frame_ms(pkt)) + pkt
+            write(frame)
+            total += len(frame)
+            npackets += 1
+        proc.stdout.close()
+        err = proc.stderr.read(2048) if proc.stderr else b""
+        proc.wait(timeout=10)
+        if proc.returncode != 0:
+            log.warning("ffmpeg(opus) 退出码 %d: %s", proc.returncode,
+                        err.decode("utf-8", "replace")[:300])
+    except Exception as exc:  # noqa: BLE001
+        log.error("Opus 转码异常: %s", exc)
+    log.info("Opus 转码完成: %s，%d 包 / %d 字节", query, npackets, total)
+    return total
+
+
+def pcm_stream_url(query: str, artist: str = "", opus: bool = True) -> str:
+    """生成设备端可下载的流 URL。
+
+    opus=True(默认): /opus 低码率 Opus 帧流（~4KB/s，根治跨境带宽瓶颈）。
+    opus=False      : /pcm 裸 24k s16le（48KB/s，旧设备兼容回退）。
+    """
     params = urllib.parse.urlencode({"q": query, "artist": artist})
     base = PUBLIC_BASE_URL or "http://127.0.0.1:10000"
-    return f"{base}/pcm?{params}"
+    path = "/opus" if opus else "/pcm"
+    return f"{base}{path}?{params}"
 
 
 # --------------------------------------------------------------------------
@@ -595,8 +750,10 @@ async def _health_handler(reader: asyncio.StreamReader,
         parts = request_line.split(" ")
         path = parts[1] if len(parts) >= 2 else "/"
 
-        if path.startswith("/pcm"):
-            # /pcm?q=<歌名>&artist=<歌手>  ->  流式返回 24k mono s16le PCM
+        if path.startswith("/pcm") or path.startswith("/opus"):
+            is_opus = path.startswith("/opus")
+            endpoint = "/opus" if is_opus else "/pcm"
+            # /opus|/pcm?q=<歌名>&artist=<歌手> -> 流式音频帧
             query = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
             song = (query.get("q") or [""])[0]
             artist = (query.get("artist") or [""])[0]
@@ -604,7 +761,7 @@ async def _health_handler(reader: asyncio.StreamReader,
                 writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
                 await writer.drain()
                 return
-            log.info("/pcm 请求: %s - %s", artist, song)
+            log.info("%s 请求: %s - %s", endpoint, artist, song)
             # 先发 200 + chunked 头，让设备端立刻开始读取（边转边传）。
             writer.write(
                 b"HTTP/1.1 200 OK\r\n"
@@ -621,11 +778,12 @@ async def _health_handler(reader: asyncio.StreamReader,
                 future = asyncio.run_coroutine_threadsafe(_write_chunk(writer, data), loop)
                 future.result(timeout=30)
 
-            total = await asyncio.to_thread(transcode_pcm, song, artist, send_chunk)
+            transcoder = transcode_opus if is_opus else transcode_pcm
+            total = await asyncio.to_thread(transcoder, song, artist, send_chunk)
             # chunked 终止块
             writer.write(b"0\r\n\r\n")
             await writer.drain()
-            log.info("/pcm 完成: %s，%d 字节", song, total)
+            log.info("%s 完成: %s，%d 字节", endpoint, song, total)
             return
 
         # 默认健康检查

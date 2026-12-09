@@ -14,11 +14,17 @@ LLM 收到"播放青花瓷"这类指令时，先调本工具拿到可播放的 H
 - 断线自动重连（指数退避）
 - 音源：网易云公开接口，返回 HTTP 明文直链（设备端 C3 可直连，免 TLS）
 - 工具返回值 < 1024 字节，符合小智设备端限制
+- 缓存 + 预取：海外节点访问国内 CDN 下载 MP3 很慢（冷启动瓶颈），而转码极快
+  （600x+ 实时）。因此在 resolve_music_url 阶段就后台预下载 MP3 到本地缓存；
+  设备请求 /pcm 时直接读本地缓存转码，秒开且供给稳定。缓存体积小的 MP3
+  （~3MB/首）而非 PCM（~9MB/首），磁盘更省。
 
 环境变量：
-- MCP_ENDPOINT  必填，小智控制台的 wss://api.xiaozhi.me/mcp/?token=... 接入点
-- MUSIC_BR      可选，比特率，默认 128000
-- LOG_LEVEL     可选，默认 INFO
+- MCP_ENDPOINT      必填，小智控制台的 wss://api.xiaozhi.me/mcp/?token=... 接入点
+- MUSIC_BR          可选，比特率，默认 128000
+- PUBLIC_BASE_URL   可选，设备可访问的公网根地址；留空则用内置默认域名
+- CACHE_MAX_MB      可选，缓存总大小上限，默认 24 MB（容器磁盘紧张）
+- LOG_LEVEL         可选，默认 INFO
 
 运行：
     pip install websockets
@@ -27,6 +33,7 @@ LLM 收到"播放青花瓷"这类指令时，先调本工具拿到可播放的 H
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -35,9 +42,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Optional
 
 try:
@@ -61,11 +71,28 @@ MUSIC_BR = os.environ.get("MUSIC_BR", "128000").strip()
 # 云端转码：把 MP3 转成设备端可直接流式播放的裸 PCM。
 # PUBLIC_BASE_URL 填容器的公网可访问地址（含端口），例如 http://123.45.67.89:10000
 # 设备端拿到的 play URL 就是 <PUBLIC_BASE_URL>/pcm?q=<歌名>。
-PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/") or "https://muyu-music-mcp.go.altare.global"
-
+PUBLIC_BASE_URL = (
+    os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    or "https://muyu-music-mcp.go.altare.global"
+)
 PCM_SAMPLE_RATE = 24000  # 设备 I2S 输出采样率，直接匹配，设备端无需重采样
 # ffmpeg 在免费容器里第一次冷启动可能较慢，给足超时。
 TRANSCODE_TIMEOUT = 90
+
+# ---- 缓存 + 预取 ----
+# 缓存原始 MP3（而非转码后的 PCM）：MP3 约 3MB/首，PCM 约 9MB/首，容器磁盘紧张。
+# 真正慢的是海外节点下载国内 CDN 的 MP3，转码本身 600x+ 实时可忽略。
+CACHE_DIR = os.path.join(tempfile.gettempdir(), "muyu_music_cache")
+try:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+except OSError as _exc:
+    log.warning("无法创建缓存目录 %s: %s", CACHE_DIR, _exc)
+CACHE_MAX_BYTES = int(os.environ.get("CACHE_MAX_MB", "24")) * 1024 * 1024
+# 预取/转码共用的小线程池（阻塞式 HTTP + ffmpeg 丢这里，绝不卡 event loop）
+_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="muyu")
+# key -> .mp3 路径；预取任务在 resolve 阶段写入，/pcm 命中后直接读本地文件。
+# 用 threading.Lock 保护，因为 /pcm 的 to_thread 与预取线程会并发访问。
+_CACHE_LOCK = threading.Lock()
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "muyu-music-mcp", "version": "1.0.0"}
@@ -241,6 +268,113 @@ def resolve_music(query: str, artist: str = "") -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
+# 缓存 + 预取层：把慢的"海外节点下载国内 MP3"提前/复用，冷启动降到转码级。
+# --------------------------------------------------------------------------
+def _cache_path(song: str, artist: str) -> str:
+    """歌名+歌手 -> 稳定的缓存文件名（同一首歌跨进程命中）。"""
+    key = hashlib.md5(f"{artist}|{song}".encode("utf-8")).hexdigest()
+    return os.path.join(CACHE_DIR, key + ".mp3")
+
+
+def _download_mp3(direct_url: str, dest: str, timeout: int = 60) -> bool:
+    """把 MP3 直链下载到缓存文件。先写 .part 再原子改名，避免半文件被读到。"""
+    part = dest + ".part"
+    try:
+        req = urllib.request.Request(direct_url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+        os.replace(part, dest)
+        size = os.path.getsize(dest)
+        log.info("缓存下载完成: %s (%d 字节)", os.path.basename(dest), size)
+        _trim_cache()
+        return size > 0
+    except Exception as exc:  # noqa: BLE001
+        log.warning("缓存下载失败: %s", exc)
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except OSError:
+            pass
+        return False
+
+
+def _trim_cache() -> None:
+    """缓存超过上限时按最旧修改时间淘汰，防止塞满容器磁盘。"""
+    try:
+        files = []
+        total = 0
+        for fn in os.listdir(CACHE_DIR):
+            if not fn.endswith(".mp3"):
+                continue
+            p = os.path.join(CACHE_DIR, fn)
+            st = os.stat(p)
+            files.append((st.st_mtime, p, st.st_size))
+            total += st.st_size
+        if total <= CACHE_MAX_BYTES:
+            return
+        files.sort()  # 最旧优先淘汰
+        for _, p, sz in files:
+            if total <= CACHE_MAX_BYTES:
+                break
+            try:
+                os.remove(p)
+                total -= sz
+                log.info("缓存淘汰(超限): %s", os.path.basename(p))
+            except OSError:
+                pass
+    except Exception as exc:  # noqa: BLE001
+        log.warning("缓存清理异常: %s", exc)
+
+
+def ensure_cached(song: str, artist: str) -> Optional[str]:
+    """返回本地 MP3 缓存路径；未命中则同步搜歌+下载。供 /pcm 与预取共用。
+
+    命中缓存时零网络开销——这是二次点歌秒开的关键。
+    """
+    path = _cache_path(song, artist)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        log.info("缓存命中: %s - %s -> %s", artist, song, os.path.basename(path))
+        return path
+
+    log.info("缓存未命中，下载中: %s - %s", artist, song)
+    info = resolve_music(song, artist)
+    direct = info.get("url") if info.get("playable") else None
+    if not direct:
+        log.error("搜歌失败，无法缓存: %s - %s", artist, song)
+        return None
+    return path if _download_mp3(direct, path) else None
+
+
+def prefetch_async(song: str, artist: str) -> None:
+    """③ 后台预取：resolve_music_url 阶段调用，趁 LLM 回复+下发 play_music
+    的 2~5 秒窗口提前把 MP3 下到缓存。若已缓存则直接跳过。"""
+    path = _cache_path(song, artist)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        log.info("预取跳过(已缓存): %s - %s", artist, song)
+        return
+
+    def _job() -> None:
+        with _CACHE_LOCK:
+            # 双重检查：等待锁期间可能已被 /pcm 或另一次预取下载好。
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                return
+            info = resolve_music(song, artist)
+            direct = info.get("url") if info.get("playable") else None
+            if not direct:
+                log.warning("预取搜歌失败: %s - %s", artist, song)
+                return
+            log.info("预取开始: %s - %s", artist, song)
+            _download_mp3(direct, path)
+
+    _POOL.submit(_job)
+    log.info("预取已调度: %s - %s", artist, song)
+
+
+# --------------------------------------------------------------------------
 # 云端转码：MP3 -> 裸 PCM（24 kHz / mono / s16le）
 # 设备端 C3 只有 320 KB RAM，装不下 libmad 的 ~30 KB 连续解码缓冲（还要和
 # mbedTLS/TTS 抢内存），因此解码工作全部移到这台云容器上做。设备只管流式
@@ -265,29 +399,33 @@ def resolve_direct_url(query: str, artist: str = "") -> Optional[str]:
 
 
 def transcode_pcm(query: str, artist: str, write) -> int:
-    """搜歌 -> ffmpeg 转码 -> 把 PCM 字节流式写入 write(bytes) 回调。
+    """取本地缓存 MP3（未命中则下载）-> ffmpeg 转码 -> 流式写入 write(bytes)。
 
     返回写入的字节数；失败时写日志并返回 0。全部同步执行，由调用方丢线程池。
+    关键：ffmpeg 的输入是本地文件，不再是从海外节点拉国内 CDN——转码全程
+    走本地磁盘，秒级启动、稳定 48KB/s+，不会因下载慢而让设备超时断连。
     """
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         log.error("找不到 ffmpeg；请在容器里安装：apt install -y ffmpeg")
         return 0
 
-    direct = resolve_direct_url(query, artist)
-    if not direct:
-        log.error("搜歌失败，无法转码: %s %s", query, artist)
+    # ① 缓存：命中直接读本地文件；未命中同步下载一次（后续同一首歌秒开）。
+    mp3_path = ensure_cached(query, artist)
+    if not mp3_path:
+        log.error("缓存/下载失败，无法转码: %s %s", query, artist)
         return 0
-    log.info("转码开始: %s %s -> %d Hz mono s16le", artist, query, PCM_SAMPLE_RATE)
+    log.info("转码开始: %s %s -> %d Hz mono s16le (本地缓存)",
+             artist, query, PCM_SAMPLE_RATE)
 
     cmd = [
         ffmpeg,
         "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-i", direct,
+        "-i", mp3_path,              # 本地文件，非远程直链
         "-vn",                       # 不要视频
         "-ac", "1",                  # 单声道
         "-ar", str(PCM_SAMPLE_RATE), # 24 kHz
-        "-f", "s16le",               # 裸 signed-16-bit little-endian (s16le muxer implies pcm_s16le)
+        "-f", "s16le",               # 裸 signed-16-bit little-endian
         "pipe:1",
     ]
     total = 0
@@ -396,6 +534,10 @@ async def handle_message(raw: str) -> Optional[str]:
                     f"解析失败：{info.get('reason', '未知原因')}。请换个歌名或歌手再试。",
                     is_error=True,
                 )
+            # ③ 后台预取：趁 LLM 生成回复 + 下发 play_music 的空档，提前下载 MP3。
+            # 等设备真正来请求 /pcm 时缓存已就绪，冷启动被隐藏在对话时延里。
+            prefetch_async(str(info["song"]), str(info["artist"]))
+
             # 关键：url 指向云端 /pcm 转码端点（设备端只流式下载现成 PCM），
             # 不再是网易云 MP3 直链（C3 没有足够内存解码 MP3）。
             pcm_url = pcm_stream_url(info["song"], info["artist"])

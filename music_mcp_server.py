@@ -461,11 +461,14 @@ def transcode_pcm(query: str, artist: str, write) -> int:
 # 48 KB/s 降到 ~4 KB/s，彻底消除海外节点到设备的跨境带宽瓶颈。
 # --------------------------------------------------------------------------
 OPUS_BITRATE = os.environ.get("OPUS_BITRATE", "24k")  # 24 kbps ≈ 3 KB/s
+# 按帧时长实时推送：设备 I2S 每帧播放 frame_ms 音频，服务端必须同速下发，
+# 否则整首歌几秒内灌满设备小队列 -> 丢帧 -> 卡顿。设为 0 可关闭 pacing。
+OPUS_PACE = os.environ.get("OPUS_PACE", "1") not in ("0", "false", "False", "no")
 OPUS_FRAME_MS = 60  # 设备端解码器偏好 60ms；ffmpeg 实际帧长由 TOC 告知设备
 
 
 def _opus_frame_ms(pkt: bytes) -> int:
-    """从 Opus 包首字节 TOC 解析实际帧时长(ms)，供设备端配置解码器。
+    """从 Opus 包首字节 TOC 解析单帧时长(ms)，供设备端配置解码器。
 
     Opus TOC: config = (toc >> 3) & 0x1f
       config 0..11  : SILK  10/20/40/60 ms
@@ -492,6 +495,24 @@ def _opus_frame_ms(pkt: bytes) -> int:
     if ms <= 40:
         return 40
     return 60
+
+
+def _opus_packet_ms(pkt: bytes) -> float:
+    """一个 Opus 包承载的总音频时长(ms)，用于服务端实时 pacing。
+
+    TOC 低 2 位 code: 0=1帧, 1/2=2帧, 3=N帧(N 在下一字节低6位)。
+    每个包可能打包多帧，pacing 必须按总时长而非单帧时长 sleep。
+    """
+    if not pkt:
+        return 20.0
+    frame = float(_opus_frame_ms(pkt))
+    code = pkt[0] & 0x03
+    if code == 3:
+        nframes = (pkt[1] & 0x3f) if len(pkt) > 1 else 1
+        return frame * max(1, nframes)
+    if code in (1, 2):
+        return frame * 2
+    return frame
 
 
 def _iter_ogg_opus_packets(chunks):
@@ -588,10 +609,17 @@ def transcode_opus(query: str, artist: str, write) -> int:
             if not first_ms:
                 first_ms = _opus_frame_ms(pkt)
                 log.info("Opus 首帧时长=%dms, 首包=%d字节", first_ms, len(pkt))
-            frame = struct.pack(">HB", len(pkt), _opus_frame_ms(pkt)) + pkt
+            frame_ms = _opus_frame_ms(pkt)
+            frame = struct.pack(">HB", len(pkt), frame_ms) + pkt
             write(frame)
             total += len(frame)
             npackets += 1
+            # Pace at real time: the device I2S consumes exactly frame_ms of
+            # audio per frame. Without this the cloud dumps the whole song in
+            # seconds, overflowing the device's small queue -> dropped frames
+            # -> stuttering. Sleeping here backs off ffmpeg's stdout pipe too.
+            if OPUS_PACE:
+                time.sleep(_opus_packet_ms(pkt) / 1000.0)
         proc.stdout.close()
         err = proc.stderr.read(2048) if proc.stderr else b""
         proc.wait(timeout=10)

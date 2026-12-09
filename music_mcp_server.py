@@ -32,6 +32,8 @@ import logging
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -55,6 +57,14 @@ log = logging.getLogger("MusicMcp")
 
 MCP_ENDPOINT = os.environ.get("MCP_ENDPOINT", "").strip()
 MUSIC_BR = os.environ.get("MUSIC_BR", "128000").strip()
+
+# 云端转码：把 MP3 转成设备端可直接流式播放的裸 PCM。
+# PUBLIC_BASE_URL 填容器的公网可访问地址（含端口），例如 http://123.45.67.89:10000
+# 设备端拿到的 play URL 就是 <PUBLIC_BASE_URL>/pcm?q=<歌名>。
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+PCM_SAMPLE_RATE = 24000  # 设备 I2S 输出采样率，直接匹配，设备端无需重采样
+# ffmpeg 在免费容器里第一次冷启动可能较慢，给足超时。
+TRANSCODE_TIMEOUT = 90
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "muyu-music-mcp", "version": "1.0.0"}
@@ -230,6 +240,89 @@ def resolve_music(query: str, artist: str = "") -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------
+# 云端转码：MP3 -> 裸 PCM（24 kHz / mono / s16le）
+# 设备端 C3 只有 320 KB RAM，装不下 libmad 的 ~30 KB 连续解码缓冲（还要和
+# mbedTLS/TTS 抢内存），因此解码工作全部移到这台云容器上做。设备只管流式
+# 下载已经解码好的 PCM 字节，直接喂 I2S。
+# --------------------------------------------------------------------------
+def find_ffmpeg() -> Optional[str]:
+    """找到 ffmpeg 可执行文件（系统安装或 imageio-ffmpeg 附带）。"""
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    try:
+        import imageio_ffmpeg  # type: ignore
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def resolve_direct_url(query: str, artist: str = "") -> Optional[str]:
+    """只取第一首可播放的 MP3 直链（供 /pcm 端点转码用）。"""
+    info = resolve_music(query, artist)
+    return info.get("url") if info.get("playable") else None
+
+
+def transcode_pcm(query: str, artist: str, write) -> int:
+    """搜歌 -> ffmpeg 转码 -> 把 PCM 字节流式写入 write(bytes) 回调。
+
+    返回写入的字节数；失败时写日志并返回 0。全部同步执行，由调用方丢线程池。
+    """
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        log.error("找不到 ffmpeg；请在容器里安装：apt install -y ffmpeg")
+        return 0
+
+    direct = resolve_direct_url(query, artist)
+    if not direct:
+        log.error("搜歌失败，无法转码: %s %s", query, artist)
+        return 0
+    log.info("转码开始: %s %s -> %d Hz mono s16le", artist, query, PCM_SAMPLE_RATE)
+
+    cmd = [
+        ffmpeg,
+        "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", direct,
+        "-vn",                       # 不要视频
+        "-ac", "1",                  # 单声道
+        "-ar", str(PCM_SAMPLE_RATE), # 24 kHz
+        "-f", "s16le",               # 裸 signed-16-bit little-endian (s16le muxer implies pcm_s16le)
+        "pipe:1",
+    ]
+    total = 0
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(8192)
+            if not chunk:
+                break
+            write(chunk)
+            total += len(chunk)
+        proc.stdout.close()
+        # 等待结束，避免僵尸进程；stderr 读出来仅用于诊断
+        err = proc.stderr.read(2048) if proc.stderr else b""
+        proc.wait(timeout=10)
+        if proc.returncode != 0:
+            log.warning("ffmpeg 退出码 %d: %s", proc.returncode,
+                        err.decode("utf-8", "replace")[:300])
+    except Exception as exc:  # noqa: BLE001
+        log.error("转码异常: %s", exc)
+    log.info("转码完成: %s，共 %d 字节（约 %.1f 秒音频）",
+             query, total, total / (PCM_SAMPLE_RATE * 2) if total else 0)
+    return total
+
+
+def pcm_stream_url(query: str, artist: str = "") -> str:
+    """生成设备端可下载的 PCM 流 URL。"""
+    params = urllib.parse.urlencode({"q": query, "artist": artist})
+    base = PUBLIC_BASE_URL or "http://127.0.0.1:10000"
+    return f"{base}/pcm?{params}"
+
+
+# --------------------------------------------------------------------------
 # JSON-RPC 2.0 处理
 # --------------------------------------------------------------------------
 def _result(msg_id: Any, result: Dict[str, Any]) -> str:
@@ -302,10 +395,13 @@ async def handle_message(raw: str) -> Optional[str]:
                     f"解析失败：{info.get('reason', '未知原因')}。请换个歌名或歌手再试。",
                     is_error=True,
                 )
+            # 关键：url 指向云端 /pcm 转码端点（设备端只流式下载现成 PCM），
+            # 不再是网易云 MP3 直链（C3 没有足够内存解码 MP3）。
+            pcm_url = pcm_stream_url(info["song"], info["artist"])
             # device_arguments 必须与设备端 inputSchema 完全一致：
             # self.online_music.play_music 必填 url + song，可选 artist
             device_arguments = {
-                "url": info["url"],
+                "url": pcm_url,
                 "song": info["song"],
                 "artist": info["artist"],
             }
@@ -350,19 +446,70 @@ async def handle_message(raw: str) -> Optional[str]:
 async def _health_handler(reader: asyncio.StreamReader,
                           writer: asyncio.StreamWriter) -> None:
     try:
-        await reader.read(1024)  # 读完请求头即可
-        body = b"OK"
+        # 读请求头（最多 8 KB，/pcm?q=中文 编码后可能较长）
+        head = await reader.readuntil(b"\r\n\r\n")
+        request_line = head.split(b"\r\n", 1)[0].decode("utf-8", "replace")
+        parts = request_line.split(" ")
+        path = parts[1] if len(parts) >= 2 else "/"
+
+        if path.startswith("/pcm"):
+            # /pcm?q=<歌名>&artist=<歌手>  ->  流式返回 24k mono s16le PCM
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+            song = (query.get("q") or [""])[0]
+            artist = (query.get("artist") or [""])[0]
+            if not song:
+                writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+                return
+            log.info("/pcm 请求: %s - %s", artist, song)
+            # 先发 200 + chunked 头，让设备端立刻开始读取（边转边传）。
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/octet-stream\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            await writer.drain()
+
+            loop = asyncio.get_running_loop()
+
+            def send_chunk(data: bytes) -> None:
+                # ffmpeg 子进程在线程池里，写回 socket 必须切回 event loop。
+                future = asyncio.run_coroutine_threadsafe(_write_chunk(writer, data), loop)
+                future.result(timeout=30)
+
+            total = await asyncio.to_thread(transcode_pcm, song, artist, send_chunk)
+            # chunked 终止块
+            writer.write(b"0\r\n\r\n")
+            await writer.drain()
+            log.info("/pcm 完成: %s，%d 字节", song, total)
+            return
+
+        # 默认健康检查
         writer.write(
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: text/plain\r\n"
             b"Content-Length: 2\r\n"
-            b"Connection: close\r\n\r\n" + body
+            b"Connection: close\r\n\r\nOK"
         )
         await writer.drain()
-    except Exception:  # noqa: BLE001
+    except asyncio.IncompleteReadError:
         pass
+    except Exception as exc:  # noqa: BLE001
+        log.warning("HTTP handler 异常: %s", exc)
     finally:
-        writer.close()
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _write_chunk(writer: asyncio.StreamWriter, data: bytes) -> None:
+    """把一个 ffmpeg 输出块以 chunked 编码写回设备。"""
+    if not data:
+        return
+    writer.write(("%X\r\n" % len(data)).encode("ascii") + data + b"\r\n")
+    await writer.drain()
 
 
 async def run_health_server() -> None:

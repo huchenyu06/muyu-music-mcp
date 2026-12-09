@@ -61,7 +61,8 @@ MUSIC_BR = os.environ.get("MUSIC_BR", "128000").strip()
 # 云端转码：把 MP3 转成设备端可直接流式播放的裸 PCM。
 # PUBLIC_BASE_URL 填容器的公网可访问地址（含端口），例如 http://123.45.67.89:10000
 # 设备端拿到的 play URL 就是 <PUBLIC_BASE_URL>/pcm?q=<歌名>。
-PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/") or "https://muyu-music-mcp.go.altare.global"
+
 PCM_SAMPLE_RATE = 24000  # 设备 I2S 输出采样率，直接匹配，设备端无需重采样
 # ffmpeg 在免费容器里第一次冷启动可能较慢，给足超时。
 TRANSCODE_TIMEOUT = 90
